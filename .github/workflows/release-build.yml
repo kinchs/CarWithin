@@ -1,0 +1,216 @@
+name: Release Build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.2.1.RC1)"
+        required: true
+        default: "1.2.1.RC1"
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      ios_short_version: ${{ steps.meta.outputs.ios_short_version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Compute version metadata
+        id: meta
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ -n "$INPUT_VERSION" ]; then
+            RAW="$INPUT_VERSION"
+          else
+            RAW="$REF_NAME"
+          fi
+          VERSION="${RAW#v}"
+          TAG="v${VERSION}"
+          IOS_SHORT="$(echo "$VERSION" | sed -E "s/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/")"
+          if echo "$VERSION" | grep -qiE "(rc|alpha|beta|-)"; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ios_short_version=${IOS_SHORT}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+  build-ios:
+    name: Build iOS Unsigned IPA
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set iOS version and regenerate Xcode project
+        env:
+          IOS_SHORT: ${{ needs.prepare.outputs.ios_short_version }}
+        run: |
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${IOS_SHORT}" App/Info.plist
+          CURRENT_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" App/Info.plist)
+          NEXT_BUILD=$((CURRENT_BUILD + 1))
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${NEXT_BUILD}" App/Info.plist
+          python3 Tools/generate_project.py
+
+      - name: Build iOS Release app (unsigned)
+        run: |
+          xcodebuild \
+            -project TDSCarKit.xcodeproj \
+            -scheme TDSCarKit \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/ios \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Package unsigned IPA
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          APP_PATH="build/ios/Build/Products/Release-iphoneos/TDSCarKit.app"
+          test -d "$APP_PATH"
+          mkdir -p build/ipa/Payload
+          cp -R "$APP_PATH" build/ipa/Payload/
+          mkdir -p dist
+          (cd build/ipa && zip -qry "$GITHUB_WORKSPACE/dist/CarWithin-${VERSION}-unsigned.ipa" Payload)
+          ls -lh "dist/CarWithin-${VERSION}-unsigned.ipa"
+
+      - name: Upload iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: dist/*.ipa
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android APK
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set Android version
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          path = Path("android/app/build.gradle.kts")
+          text = path.read_text(encoding="utf-8")
+          text = re.sub(r"versionName\s*=\s*\"[^\"]+\"", f"versionName = \"{os.environ['VERSION']}\"", text, count=1)
+          m = re.search(r"versionCode\s*=\s*(\d+)", text)
+          if m:
+              text = re.sub(r"versionCode\s*=\s*\d+", f"versionCode = {int(m.group(1)) + 1}", text, count=1)
+          path.write_text(text, encoding="utf-8")
+          PY
+
+      - name: Build Android Release APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Align and sign release APK for direct install
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          test -f "$UNSIGNED_APK"
+          BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+          mkdir -p dist build/android-sign
+          keytool -genkeypair -v \
+            -keystore build/android-sign/ci-release.jks \
+            -storepass android -keypass android \
+            -alias carwithin -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=CarWithin CI, OU=Dev, O=CarWithin, L=Shanghai, S=Shanghai, C=CN"
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$UNSIGNED_APK" build/android-sign/aligned.apk
+          OUT_APK="dist/CarWithin-${VERSION}-android.apk"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks build/android-sign/ci-release.jks \
+            --ks-key-alias carwithin \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out "$OUT_APK" \
+            build/android-sign/aligned.apk
+          "$BUILD_TOOLS/apksigner" verify "$OUT_APK"
+          ls -lh "$OUT_APK"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist/*.apk
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [prepare, build-ios, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          PRERELEASE_FLAG=""
+          if [ "$PRERELEASE" = "true" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" artifacts/* \
+              --repo "${{ github.repository }}" \
+              --target "$COMMIT_SHA" \
+              --title "CarWithin ${VERSION}" \
+              --notes "Automated build for ${VERSION} from commit ${COMMIT_SHA}." \
+              $PRERELEASE_FLAG
+          fi
